@@ -9,11 +9,14 @@
 6. output/monthly_sales_report.xlsx に
    「サマリー」「商品別ランキング」「cleaned_data」「error_log」の
    4シートを、書式・数式・グラフ付きで出力
+7. 対応外・壊れたファイルは読み飛ばして error_log に記録し、
+   処理ログを logs/ に日時付きで保存（終了コードで結果を通知）
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 import unicodedata
@@ -23,13 +26,46 @@ from pathlib import Path
 import pandas as pd
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 BASE_DIR = Path(__file__).resolve().parent
 INPUT_DIR = BASE_DIR / "input"
 OUTPUT_DIR = BASE_DIR / "output"
+LOG_DIR = BASE_DIR / "logs"
 CONFIG_PATH = BASE_DIR / "config.json"
+
+# 終了コード: 0=成功 / 1=出力・設定などのエラー / 2=入力ファイルの問題 /
+# 3=有効な明細が0件。run_report.bat がこの値で案内文を出し分ける。
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_INPUT_ERROR = 2
+EXIT_NO_VALID_ROWS = 3
+
+logger = logging.getLogger("sales_report_tool")
+
+
+class InputError(RuntimeError):
+    """入力フォルダ・入力ファイルの問題（利用者が直せるエラー）。"""
+
+
+def setup_logging(log_dir: Path | None = None) -> Path:
+    """logs/ に日時付きログファイルを作り、画面にも同じ内容を出す。"""
+    log_dir = log_dir or LOG_DIR
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"report_{datetime.now():%Y%m%d_%H%M%S}.log"
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.handlers.clear()
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    return log_path
 
 CANONICAL_COLUMNS = ["date", "store", "product", "quantity", "unit_price", "amount"]
 DATE_FORMATS = ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日", "%Y%m%d"]
@@ -48,9 +84,21 @@ YEN_FORMAT = '#,##0"円"'
 NUMBER_FORMAT = "#,##0"
 
 
-def load_config() -> dict:
-    with CONFIG_PATH.open(encoding="utf-8") as f:
-        return json.load(f)
+def load_config(path: Path | None = None) -> dict:
+    path = path or CONFIG_PATH
+    if not path.exists():
+        raise InputError(
+            f"設定ファイル {path.name} が見つかりません。"
+            "ツール一式がそろっているか確認してください。"
+        )
+    try:
+        with path.open(encoding="utf-8") as f:
+            return json.load(f)
+    except json.JSONDecodeError as exc:
+        raise InputError(
+            f"設定ファイル {path.name} の書き方が壊れています（{exc}）。"
+            "カンマや引用符の付け忘れがないか確認してください。"
+        ) from exc
 
 
 def normalize_text(value: object) -> str:
@@ -128,29 +176,78 @@ def map_columns(df: pd.DataFrame, column_aliases: dict) -> dict[str, str]:
     return mapping
 
 
-def collect_rows(config: dict) -> tuple[list[dict], list[dict]]:
-    """全ファイルを読み、正規化済みの有効行とエラー行に分ける。"""
-    files = sorted(
-        p
-        for p in INPUT_DIR.iterdir()
-        if p.is_file()
-        and p.suffix.lower() in (".csv", ".xlsx")
-        and not p.name.startswith("~$")
+def collect_rows(
+    config: dict, input_dir: Path | None = None
+) -> tuple[list[dict], list[dict]]:
+    """全ファイルを読み、正規化済みの有効行とエラー行に分ける。
+
+    対応外ファイルや壊れたファイルが混ざっていても全体は止めず、
+    error_log 行として記録して残りのファイルで処理を続ける。
+    入力フォルダ自体がない・対象ファイルが1つもない場合だけ InputError。
+    """
+    input_dir = input_dir or INPUT_DIR
+    if not input_dir.exists():
+        input_dir.mkdir(parents=True, exist_ok=True)
+        raise InputError(
+            f"入力フォルダ {input_dir.name}/ がなかったので作成しました。"
+            "売上ファイル（CSV / Excel）を入れてから、もう一度実行してください。"
+        )
+    if not input_dir.is_dir():
+        raise InputError(f"{input_dir} はフォルダではありません。")
+
+    all_files = sorted(
+        p for p in input_dir.iterdir() if p.is_file() and not p.name.startswith("~$")
     )
+    files = [p for p in all_files if p.suffix.lower() in (".csv", ".xlsx")]
+    unsupported = [p for p in all_files if p.suffix.lower() not in (".csv", ".xlsx")]
+
+    error_rows: list[dict] = []
+    for path in unsupported:
+        logger.warning(
+            "対応外ファイルのため読み飛ばしました: %s（対応形式は .csv / .xlsx）",
+            path.name,
+        )
+        error_rows.append(
+            {
+                "source_file": path.name,
+                "source_row": "-",
+                "reason": "対応外ファイルのため読み飛ばし（対応形式は .csv / .xlsx）",
+                "raw": path.suffix or "(拡張子なし)",
+            }
+        )
+
     if not files:
-        raise RuntimeError(
-            f"{INPUT_DIR} に CSV / Excel ファイルがありません。"
-            "先に make_dummy_data.py を実行するか、売上ファイルを入れてください。"
+        if unsupported:
+            raise InputError(
+                f"{input_dir.name}/ に対応形式（.csv / .xlsx）のファイルがありません。"
+                f"入っていたのは対応外の {len(unsupported)} 件だけでした。"
+                "売上ファイルを入れてから、もう一度実行してください。"
+            )
+        raise InputError(
+            f"{input_dir.name}/ に CSV / Excel ファイルがありません。"
+            "売上ファイルを入れてから、もう一度実行してください"
+            "（デモでは make_dummy_data.py で練習データを作れます）。"
         )
 
     store_aliases = config.get("store_aliases", {})
     product_aliases = config.get("product_aliases", {})
     valid_rows: list[dict] = []
-    error_rows: list[dict] = []
     seen: set[tuple] = set()
 
     for path in files:
-        df = read_input_file(path)
+        try:
+            df = read_input_file(path)
+        except Exception as exc:  # noqa: BLE001 - 壊れた1ファイルで全体を止めない
+            logger.warning("ファイルを読み込めませんでした: %s（%s）", path.name, exc)
+            error_rows.append(
+                {
+                    "source_file": path.name,
+                    "source_row": "-",
+                    "reason": "ファイルを読み込めませんでした（壊れている可能性があります）",
+                    "raw": str(exc),
+                }
+            )
+            continue
         mapping = map_columns(df, config["column_aliases"])
         missing = [c for c in CANONICAL_COLUMNS if c not in mapping.values()]
         if missing:
@@ -317,7 +414,37 @@ def build_workbook(rows: list[dict], errors: list[dict], output_path: Path) -> N
     ws.cell(row=check_row, column=1).border = THIN_BORDER
     check_cell.border = THIN_BORDER
 
-    store_title_row = check_row + 2
+    # 検算結果を一目で分かるように表示（売上合計と検算セルの一致を数式で判定）
+    result_row = check_row + 1
+    ws.cell(row=result_row, column=1, value="検算結果").font = Font(bold=True)
+    result_cell = ws.cell(
+        row=result_row,
+        column=2,
+        value=f'=IF(B5=B{check_row},"✓ OK（一致）","✗ NG（不一致）")',
+    )
+    result_cell.font = Font(bold=True, size=12)
+    result_cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.cell(row=result_row, column=1).border = THIN_BORDER
+    result_cell.border = THIN_BORDER
+    result_ref = f"B{result_row}"
+    ws.conditional_formatting.add(
+        result_ref,
+        FormulaRule(
+            formula=[f'$B$5=$B${check_row}'],
+            fill=PatternFill("solid", fgColor="C6EFCE"),
+            font=Font(bold=True, size=12, color="006100"),
+        ),
+    )
+    ws.conditional_formatting.add(
+        result_ref,
+        FormulaRule(
+            formula=[f'$B$5<>$B${check_row}'],
+            fill=PatternFill("solid", fgColor="FFC7CE"),
+            font=Font(bold=True, size=12, color="9C0006"),
+        ),
+    )
+
+    store_title_row = result_row + 2
     ws.cell(row=store_title_row, column=1, value="店舗別売上").font = SUBTITLE_FONT
     header_row = store_title_row + 1
     for col, title in enumerate(["店舗", "売上", "数量", "明細件数"], start=1):
@@ -471,34 +598,66 @@ def build_workbook(rows: list[dict], errors: list[dict], output_path: Path) -> N
 
 
 def main() -> int:
-    config = load_config()
     try:
+        log_path = setup_logging()
+    except OSError as exc:
+        print(f"エラー: ログフォルダを作成できませんでした（{exc}）", file=sys.stderr)
+        return EXIT_ERROR
+    logger.info("月次売上レポートの作成を開始します。")
+
+    try:
+        config = load_config()
         rows, errors = collect_rows(config)
-    except RuntimeError as exc:
-        print(f"エラー: {exc}", file=sys.stderr)
-        return 1
+    except InputError as exc:
+        logger.error("エラー: %s", exc)
+        logger.info("ログ: %s", log_path)
+        return EXIT_INPUT_ERROR
+    except Exception as exc:  # noqa: BLE001 - 想定外でも日本語で案内して終了
+        logger.exception("想定外のエラーが発生しました: %s", exc)
+        logger.info("ログ: %s", log_path)
+        return EXIT_ERROR
 
     if not rows:
-        print("エラー: 有効な明細が1件もありませんでした。", file=sys.stderr)
-        return 1
+        logger.error(
+            "エラー: 有効な明細が1件もありませんでした。"
+            "入力ファイルの中身（列名・日付・数量など）を確認してください。"
+        )
+        for error in errors[:10]:
+            logger.error(
+                "  除外: %s（%s行目）%s",
+                error["source_file"],
+                error["source_row"],
+                error["reason"],
+            )
+        logger.info("ログ: %s", log_path)
+        return EXIT_NO_VALID_ROWS
 
     output_path = OUTPUT_DIR / config.get("output_file", "monthly_sales_report.xlsx")
     try:
         build_workbook(rows, errors, output_path)
     except PermissionError:
-        print(
-            f"エラー: {output_path.name} を書き込めませんでした。"
+        logger.error(
+            "エラー: %s を書き込めませんでした。"
             "Excelで開いたままになっていたら、閉じてから再実行してください。",
-            file=sys.stderr,
+            output_path.name,
         )
-        return 1
+        logger.info("ログ: %s", log_path)
+        return EXIT_ERROR
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("レポート作成中に想定外のエラーが発生しました: %s", exc)
+        logger.info("ログ: %s", log_path)
+        return EXIT_ERROR
 
     total = sum(r["amount"] for r in rows)
-    print(f"有効明細: {len(rows)}件")
-    print(f"除外行: {len(errors)}件（error_logシートを確認してください）")
-    print(f"売上合計: {total:,}円")
-    print(f"出力: {output_path}")
-    return 0
+    quantity = sum(r["quantity"] for r in rows)
+    logger.info("有効明細: %d件", len(rows))
+    logger.info("除外行: %d件（error_logシートを確認してください）", len(errors))
+    logger.info("売上合計: %s円", f"{total:,}")
+    logger.info("販売数量合計: %s", f"{quantity:,}")
+    logger.info("出力: %s", output_path)
+    logger.info("ログ: %s", log_path)
+    logger.info("完了しました。")
+    return EXIT_OK
 
 
 if __name__ == "__main__":
